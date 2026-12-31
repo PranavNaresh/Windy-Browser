@@ -1,0 +1,83 @@
+name: Windy Browser AppImage development
+on:
+  push:
+    branches: ['development/linux']
+    paths:
+      - '.github/workflows/build-appimage.yml'
+      - 'windy-browser-source.tar.gz'
+      - 'package-linux.sh'
+      - 'smoke-linux.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  appimage-amd64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Extract desktop source
+        run: |
+          mkdir -p security tools verified-appimage
+          tar -xzf windy-browser-source.tar.gz
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - name: Mandatory dependency audit and tests
+        working-directory: browser
+        run: |
+          npm audit --package-lock-only --ignore-scripts --audit-level=low --json | tee ../security/npm-audit.json
+          npm ci --no-audit
+          npm test
+          npm run build:linux
+      - name: Install scanner, test dependencies and pinned AppImage tooling
+        run: |
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam dpkg-dev xvfb xauth xdotool desktop-file-utils libgtk-3-0 libasound2 libnss3 libgbm1 libxss1 libatomic1 squashfs-tools
+          if systemctl is-active --quiet clamav-freshclam.service; then sudo systemctl stop clamav-freshclam.service; fi
+          sudo freshclam 2>&1 | tee security/freshclam.log
+          curl --fail --silent --show-error --location --retry 3 -o tools/appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl --fail --silent --show-error --location --retry 3 -o tools/runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          printf '%s\n' 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  tools/appimagetool' '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  tools/runtime-x86_64' | sha256sum -c | tee security/tool-checksums.log
+          clamscan --recursive --infected tools | tee security/tool-scan.log
+          chmod 0755 tools/appimagetool
+      - name: Build AppImage with pinned runtime
+        run: |
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$PWD/tools/appimagetool" APPIMAGETOOL_RUNTIME_FILE="$PWD/tools/runtime-x86_64" bash package-linux.sh
+          cp dist/*.AppImage verified-appimage/
+          (cd verified-appimage; sha256sum *.AppImage > SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt)
+      - name: Verify and scan extracted AppImage
+        run: |
+          mkdir -p scan
+          image=$(realpath verified-appimage/*.AppImage)
+          (cd scan; "$image" --appimage-extract >/dev/null)
+          test -x scan/squashfs-root/Windy
+          test ! -u scan/squashfs-root/chrome-sandbox
+          desktop-file-validate scan/squashfs-root/windy-browser.desktop
+          clamscan --recursive --infected --max-filesize=400M --max-scansize=1000M scan verified-appimage | tee security/appimage-scan.log
+      - name: Test AppImage browser startup with normal sandbox
+        run: |
+          image=$(realpath verified-appimage/*.AppImage)
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 60s xvfb-run -a bash smoke-linux.sh "$image" 2>&1 | tee security/startup.log
+      - name: Upload AppImage security diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Windy-AppImage-security
+          path: security/
+          if-no-files-found: warn
+      - name: Upload tested AppImage development artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Windy-Linux-AppImage-amd64-dev
+          path: verified-appimage/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
