@@ -1,0 +1,72 @@
+name: Windy Browser Linux development
+on:
+  push:
+    branches: ['development/linux']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Extract existing desktop source
+        run: |
+          mkdir -p security
+          tar -xzf windy-browser-source.tar.gz
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - name: Mandatory dependency audit
+        working-directory: browser
+        run: |
+          npm audit --package-lock-only --ignore-scripts --audit-level=low --json | tee ../security/npm-audit.json
+      - name: Build existing Windy Browser
+        working-directory: browser
+        run: |
+          npm ci --no-audit
+          npm test
+          npm run build:linux
+      - name: Build Debian and portable packages
+        run: |
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends dpkg-dev desktop-file-utils xvfb xauth xdotool clamav clamav-freshclam
+          bash package-linux.sh
+          mkdir -p scan/deb scan/tar
+          dpkg-deb -x dist/*.deb scan/deb
+          tar -xzf dist/*.tar.gz -C scan/tar
+          desktop-file-validate scan/deb/usr/share/applications/windy-browser.desktop
+          (cd dist; sha256sum -c SHA256SUMS.txt)
+      - name: Refresh malware definitions and scan extracted packages
+        run: |
+          if systemctl is-active --quiet clamav-freshclam.service; then sudo systemctl stop clamav-freshclam.service; fi
+          sudo freshclam 2>&1 | tee security/freshclam.log
+          clamscan --recursive --infected --max-filesize=400M --max-scansize=1000M scan 2>&1 | tee security/clamav.log
+      - name: Install and verify sandboxed browser startup as normal user
+        run: |
+          sudo apt-get install -y "./$(find dist -name '*.deb' -print -quit)"
+          test "$(stat -c '%u:%g:%a' /opt/windy-browser/chrome-sandbox)" = '0:0:4755'
+          timeout 60s xvfb-run -a bash smoke-linux.sh /usr/bin/windy-browser 2>&1 | tee security/startup.log
+      - name: Upload security diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Windy-Linux-security
+          path: security/
+          if-no-files-found: warn
+      - name: Upload verified Linux development packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Windy-Linux-v0.2.0-amd64-dev
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
